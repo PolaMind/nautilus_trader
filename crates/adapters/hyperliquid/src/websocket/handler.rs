@@ -848,7 +848,7 @@ impl FeedHandler {
             // reconnect, unsubscribe/resubscribe, and unsolicited snapshots.
             let revision = if is_snapshot {
                 let epoch = NEXT_COMPACT_SOURCE_EPOCH
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                         value.checked_add(1)
                     })
                     .map_err(|_| anyhow::anyhow!("Compact source epoch exhausted"))?;

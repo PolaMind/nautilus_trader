@@ -171,6 +171,8 @@ fn decode_order_book_deltas_body(
         sequence,
         ts_event,
         ts_init,
+        // The existing SBE wire layout carries no adapter-local revision.
+        source_revision: None,
     })
 }
 

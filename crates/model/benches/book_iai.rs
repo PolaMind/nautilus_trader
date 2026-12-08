@@ -87,6 +87,7 @@ fn bench_orderbook_apply_deltas() {
         sequence: 1,
         ts_event: 1.into(),
         ts_init: 2.into(),
+        source_revision: None,
     };
 
     book.apply_deltas(&deltas).unwrap();

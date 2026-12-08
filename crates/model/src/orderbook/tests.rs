@@ -9495,6 +9495,7 @@ fn test_apply_deltas_does_not_validate_children_constructed_literally() {
         sequence: 2,
         ts_event: 2.into(),
         ts_init: 2.into(),
+        source_revision: None,
     };
     let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
 
@@ -9532,6 +9533,7 @@ fn test_apply_deltas_does_not_validate_children_constructed_literally() {
         sequence: 3,
         ts_event: 3.into(),
         ts_init: 3.into(),
+        source_revision: None,
     };
 
     book.apply_deltas_unchecked(&mismatched_deltas).unwrap();

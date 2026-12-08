@@ -59,6 +59,7 @@ pub struct OrderBookDeltas {
     ///
     /// Not a venue sequence, order identity, or cross-process identifier.
     /// Only a proven complete source event may carry this metadata.
+    /// The existing SBE wire layout does not carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<(u64, u64)>,
 }

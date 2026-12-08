@@ -232,6 +232,21 @@ fn test_order_book_deltas_roundtrip() {
 }
 
 #[rstest]
+fn test_order_book_deltas_sbe_has_no_source_revision() {
+    let mut value = stub_deltas();
+    let original = value.to_sbe().unwrap();
+    value.source_revision = Some((7, 3));
+    let bytes = value.to_sbe().unwrap();
+    assert_eq!(bytes, original);
+
+    let decoded = OrderBookDeltas::from_sbe(&bytes).unwrap();
+    assert_eq!(decoded.source_revision, None);
+    let mut scratch = Vec::new();
+    let reused = OrderBookDeltas::from_sbe_reuse(&bytes, &mut scratch).unwrap();
+    assert_eq!(reused.source_revision, None);
+}
+
+#[rstest]
 fn test_order_book_deltas_preserve_delta_instrument_ids() {
     // Built as a literal because `OrderBookDeltas::new` rejects children whose
     // instrument ID differs from the wrapper's. The heterogeneity is the point
@@ -274,6 +289,7 @@ fn test_order_book_deltas_preserve_delta_instrument_ids() {
         sequence: 2,
         ts_event: 12.into(),
         ts_init: 13.into(),
+        source_revision: None,
     };
 
     let bytes = value.to_sbe().unwrap();

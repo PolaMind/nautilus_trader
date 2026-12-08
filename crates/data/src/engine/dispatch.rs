@@ -141,9 +141,10 @@ impl DataEngine {
             // Rebatching must never manufacture continuity evidence.
             let source_revision = deltas.source_revision.filter(|_| {
                 !self.buffered_deltas_map.contains_key(&instrument_id)
-                    && deltas.deltas.last().is_some_and(|last| {
-                        RecordFlag::F_LAST.matches(last.flags)
-                    })
+                    && deltas
+                        .deltas
+                        .last()
+                        .is_some_and(|last| RecordFlag::F_LAST.matches(last.flags))
                     && deltas
                         .deltas
                         .iter()
