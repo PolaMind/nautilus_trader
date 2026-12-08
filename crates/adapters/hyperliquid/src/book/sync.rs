@@ -50,6 +50,8 @@ struct TrackedBook {
     sync: Book,
     deltas: Option<CancellationToken>,
     depth: Option<CancellationToken>,
+    // Last compact revision actually admitted to the delta publication channel.
+    published_revision: Option<(u64, u64)>,
 }
 
 impl TrackedBook {
@@ -58,6 +60,7 @@ impl TrackedBook {
             sync: Book::new(now),
             deltas: None,
             depth: None,
+            published_revision: None,
         }
     }
 
@@ -120,9 +123,43 @@ impl BookSyncTracker {
     }
 
     /// Revokes publication without releasing the venue subscription or its recovery.
-    pub(crate) fn retire_compact_publication(&self, publication: &CancellationToken) {
-        let _books = self.books.lock();
+    pub(crate) fn retire_compact_publication(
+        &self,
+        instrument_id: InstrumentId,
+        stream_use: BookStreamUse,
+        publication: &CancellationToken,
+        invalidate: impl FnOnce(InstrumentId, (u64, u64)),
+    ) {
+        let mut books = self.books.lock();
         publication.cancel();
+        if stream_use == BookStreamUse::Deltas
+            && let Some(book) = books.get_mut(&instrument_id)
+            && let Some(revision) = book.published_revision.take()
+        {
+            invalidate(instrument_id, revision);
+        }
+    }
+
+    /// Publishes retirement of previously admitted compact deltas under the same
+    /// lock as publication. A depth-only stream has no delta revision to revoke.
+    pub(crate) fn invalidate_compact(
+        &self,
+        instrument_id: Option<InstrumentId>,
+        mut invalidate: impl FnMut(InstrumentId, (u64, u64)),
+    ) {
+        let mut books = self.books.lock();
+        let mut ids = match instrument_id {
+            Some(id) => vec![id],
+            None => books.keys().copied().collect(),
+        };
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(book) = books.get_mut(&id)
+                && let Some(revision) = book.published_revision.take()
+            {
+                invalidate(id, revision);
+            }
+        }
     }
 
     /// Commits a new compact use after any required snapshot write is queued.
@@ -192,6 +229,7 @@ impl BookSyncTracker {
         &self,
         instrument_id: InstrumentId,
         is_snapshot: bool,
+        source_revision: Option<(u64, u64)>,
         now: Instant,
         publish: impl FnOnce(bool, bool),
     ) {
@@ -205,14 +243,19 @@ impl BookSyncTracker {
             };
 
             if accepted {
+                let publish_deltas = book
+                    .deltas
+                    .as_ref()
+                    .is_some_and(|token| !token.is_cancelled());
                 publish(
-                    book.deltas
-                        .as_ref()
-                        .is_some_and(|token| !token.is_cancelled()),
+                    publish_deltas,
                     book.depth
                         .as_ref()
                         .is_some_and(|token| !token.is_cancelled()),
                 );
+                if publish_deltas {
+                    book.published_revision = source_revision;
+                }
             }
         }
     }
@@ -360,7 +403,7 @@ mod tests {
         let now = Instant::now();
         let record = |snapshot| {
             let mut published = None;
-            tracker.record_compact(id, snapshot, now, |deltas, depth| {
+            tracker.record_compact(id, snapshot, None, now, |deltas, depth| {
                 published = Some((deltas, depth));
             });
             published
@@ -393,6 +436,61 @@ mod tests {
         assert!(recovery.is_running());
         assert_eq!(record(true), Some((true, false)));
         assert!(recovery.is_accepted());
+    }
+
+    #[rstest]
+    fn compact_invalidation_revokes_only_published_revision_once() {
+        let tracker = BookSyncTracker::default();
+        let id = instrument_id();
+        let now = Instant::now();
+        let publication = CancellationToken::new();
+        let registration = BookStreamRegistry::default().register(
+            "BTC".into(),
+            BookStreamUse::Deltas,
+            Default::default(),
+        );
+        let (_, gate) = tracker
+            .register_compact(
+                id,
+                BookStreamUse::Deltas,
+                registration,
+                publication.clone(),
+                now,
+                |cancel, gate| Ok((cancel, gate)),
+            )
+            .unwrap()
+            .unwrap();
+        gate.open();
+        let mut invalidated = Vec::new();
+        tracker.invalidate_compact(None, |id, revision| invalidated.push((id, revision)));
+        assert!(invalidated.is_empty());
+        tracker.record_compact(id, true, Some((1, 1)), now, |deltas, _| {
+            assert!(deltas);
+        });
+        tracker.record_compact(id, false, Some((1, 2)), now, |deltas, _| {
+            assert!(deltas);
+        });
+        tracker.invalidate_compact(Some(id), |id, revision| {
+            invalidated.push((id, revision));
+        });
+        tracker.invalidate_compact(None, |id, revision| invalidated.push((id, revision)));
+        assert_eq!(invalidated, vec![(id, (1, 2))]);
+
+        tracker.reset_on_reconnect();
+        tracker.record_compact(id, false, Some((1, 3)), now, |_, _| {
+            panic!("retired update cannot restore synchronization");
+        });
+        tracker.record_compact(id, true, Some((2, 1)), now, |deltas, _| {
+            assert!(deltas);
+        });
+        tracker.retire_compact_publication(
+            id,
+            BookStreamUse::Deltas,
+            &publication,
+            |id, revision| invalidated.push((id, revision)),
+        );
+        assert_eq!(invalidated, vec![(id, (1, 2)), (id, (2, 1))]);
+        tracker.invalidate_compact(None, |_, _| panic!("duplicate retirement"));
     }
 
     #[rstest]
@@ -434,7 +532,7 @@ mod tests {
         assert!(matches!(result, Err(HyperliquidWsError::ChannelSend(_))));
         assert_eq!(phase(&tracker, id), Some(BookPhase::Synced(())));
         let mut published = None;
-        tracker.record_compact(id, false, now, |deltas, depth| {
+        tracker.record_compact(id, false, None, now, |deltas, depth| {
             published = Some((deltas, depth));
         });
         assert_eq!(published, Some((false, true)));
