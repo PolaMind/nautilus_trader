@@ -598,7 +598,8 @@ impl LiveNodeBuilder {
             );
         }
 
-        let handle = LiveNodeHandle::new();
+        let handle =
+            LiveNodeHandle::new_for_sandbox(self.config.environment == Environment::Sandbox);
         let runner = AsyncRunner::new();
         runner.bind_senders_for_node(handle.clone());
 

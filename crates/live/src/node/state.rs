@@ -121,6 +121,7 @@ pub struct LiveNodeHandle {
     control: Arc<AtomicU8>,
     pub(crate) metrics: Arc<RunnerMetrics>,
     pub(crate) publication_fence: Arc<DataPublicationFence>,
+    pub(crate) fence_ingress_enabled: bool,
 }
 
 impl Default for LiveNodeHandle {
@@ -137,6 +138,14 @@ impl LiveNodeHandle {
             control: Arc::new(AtomicU8::new(NodeState::Idle.as_u8())),
             metrics: Arc::new(RunnerMetrics::default()),
             publication_fence: Arc::new(DataPublicationFence::default()),
+            fence_ingress_enabled: false,
+        }
+    }
+
+    pub(crate) fn new_for_sandbox(sandbox: bool) -> Self {
+        Self {
+            fence_ingress_enabled: sandbox,
+            ..Self::new()
         }
     }
 
@@ -200,7 +209,7 @@ impl LiveNodeHandle {
     }
 
     /// Requests a bounded publication fence on the hosted Sandbox owner thread.
-    /// Poll `data_fence_active` before reading the frozen view or submitting.
+    /// Poll `data_fence_status` before reading the frozen view or submitting.
     ///
     /// # Errors
     /// Returns an error for unsupported nodes, invalid limits or busy fences.
@@ -217,16 +226,16 @@ impl LiveNodeHandle {
         self.publication_fence.request(max_events, timeout_ms, abort_signal)
     }
 
-    /// Returns whether the fence was granted and remains valid.
+    /// Returns (granted, queued data events) for a valid requested fence.
     ///
     /// # Errors
     /// Returns an error for a stale token, failed fence or stopped node.
-    pub fn data_fence_active(&self, token: u64) -> anyhow::Result<bool> {
+    pub fn data_fence_status(&self, token: u64) -> anyhow::Result<(bool, usize)> {
         anyhow::ensure!(
             self.is_running() && !self.should_stop(),
             "DATA_FENCE_NODE_NOT_RUNNING"
         );
-        self.publication_fence.active(token)
+        self.publication_fence.status(token)
     }
 
     /// Releases a granted valid fence, allowing the original FIFO to drain.

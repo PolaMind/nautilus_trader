@@ -188,10 +188,10 @@ impl PyLiveNodeHandle {
             .map_err(to_pyruntime_err)
     }
 
-    /// Returns true once the native runner grants a valid fence.
-    #[pyo3(name = "data_fence_active")]
-    fn py_data_fence_active(&self, token: u64) -> PyResult<bool> {
-        self.inner.data_fence_active(token).map_err(to_pyruntime_err)
+    /// Returns (granted, queued data events) for a valid requested fence.
+    #[pyo3(name = "data_fence_status")]
+    fn py_data_fence_status(&self, token: u64) -> PyResult<(bool, usize)> {
+        self.inner.data_fence_status(token).map_err(to_pyruntime_err)
     }
 
     /// Releases a valid fence and resumes the original data FIFO.

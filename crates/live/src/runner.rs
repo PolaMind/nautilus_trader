@@ -340,7 +340,11 @@ impl AsyncRunner {
             node_handle: sender.node_handle.clone(),
         }));
         #[cfg(feature = "node")]
-        let (data_events, system_events) = if let Some(handle) = &sender.node_handle {
+        let (data_events, system_events) = if let Some(handle) = sender
+            .node_handle
+            .as_ref()
+            .filter(|handle| handle.fence_ingress_enabled)
+        {
             (
                 EventSender::with_ingress(self.data_evt_tx.clone(), handle.publication_fence.clone()),
                 EventSender::with_ingress(self.system_evt_tx.clone(), handle.publication_fence.clone()),

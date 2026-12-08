@@ -140,13 +140,14 @@ impl DataPublicationFence {
         Ok(token)
     }
 
-    pub(super) fn active(&self, token: u64) -> anyhow::Result<bool> {
+    pub(super) fn status(&self, token: u64) -> anyhow::Result<(bool, usize)> {
         let mut state = self.state.lock();
         state.check_owner()?;
         if state.expire(Instant::now()) {
             self.changed.notify_one();
         }
-        Ok(state.lease(token)?.active)
+        let lease = state.lease(token)?;
+        Ok((lease.active, lease.queued))
     }
 
     pub(super) fn release(&self, token: u64) -> anyhow::Result<()> {
@@ -312,18 +313,18 @@ mod tests {
         sender.send(data("before")).unwrap();
         let token = fence.request(2, 5_000, "invalid").unwrap();
         assert!(!fence.poll(true, || rx.is_empty()).active);
-        assert!(!fence.active(token).unwrap());
+        assert_eq!(fence.status(token).unwrap(), (false, 0));
         assert_eq!(name(rx.try_recv().unwrap()), "before");
         assert!(fence.poll(true, || rx.is_empty()).active);
         sender.send(data("first")).unwrap();
         sender.clone().send(data("second")).unwrap();
-        assert!(fence.active(token).unwrap());
+        assert_eq!(fence.status(token).unwrap(), (true, 2));
         assert_eq!(rx.len(), 2);
         fence.release(token).unwrap();
         assert!(!fence.poll(true, || rx.is_empty()).active);
         assert_eq!(name(rx.try_recv().unwrap()), "first");
         assert_eq!(name(rx.try_recv().unwrap()), "second");
-        assert!(fence.active(token).is_err());
+        assert!(fence.status(token).is_err());
     }
 
     #[test]
@@ -336,7 +337,10 @@ mod tests {
         assert!(fence.poll(true, || rx.is_empty()).active);
         sender.send(data("first")).unwrap();
         sender.send(data("overflow")).unwrap();
-        assert_eq!(fence.active(token).unwrap_err().to_string(), "DATA_FENCE_OVERFLOW");
+        assert_eq!(
+            fence.status(token).unwrap_err().to_string(),
+            "DATA_FENCE_OVERFLOW"
+        );
         assert_eq!(name(rx.try_recv().unwrap()), "first");
         assert_eq!(name(rx.try_recv().unwrap()), "overflow");
         assert!(fence.request(1, 5_000, "invalid").is_err());
@@ -351,8 +355,13 @@ mod tests {
         let sender = DispatchSender::with_ingress(tx, fence.clone());
         let token = fence.request(2, 5_000, "invalid").unwrap();
         assert!(fence.poll(true, || rx.is_empty()).active);
-        thread::spawn(move || sender.send(data("invalid")).unwrap()).join().unwrap();
-        assert_eq!(fence.active(token).unwrap_err().to_string(), "DATA_FENCE_INVALIDATED");
+        thread::spawn(move || sender.send(data("invalid")).unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(
+            fence.status(token).unwrap_err().to_string(),
+            "DATA_FENCE_INVALIDATED"
+        );
         assert_eq!(name(rx.try_recv().unwrap()), "invalid");
     }
 
@@ -365,7 +374,12 @@ mod tests {
         let token = fence.request(1, 5_000, "invalid").unwrap();
         assert!(fence.poll(true, || true).active);
         let other = fence.clone();
-        assert!(thread::spawn(move || other.release(token)).join().unwrap().is_err());
+        assert!(
+            thread::spawn(move || other.release(token))
+                .join()
+                .unwrap()
+                .is_err()
+        );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sender = DispatchSender::with_ingress(tx, fence.clone());
         sender.send(SystemEvent::SocketState(
@@ -373,14 +387,20 @@ mod tests {
                 ClientId::from("FEED"), None, Ustr::from("data"), SocketState::Disconnected,
             ),
         )).unwrap();
-        assert_eq!(fence.active(token).unwrap_err().to_string(), "DATA_FENCE_DISCONNECTED");
+        assert_eq!(
+            fence.status(token).unwrap_err().to_string(),
+            "DATA_FENCE_DISCONNECTED"
+        );
         assert!(rx.try_recv().is_ok());
 
         let fence = DataPublicationFence::default();
         fence.enable();
         let token = fence.request(1, 5_000, "invalid").unwrap();
         fence.state.lock().lease.as_mut().unwrap().deadline = Instant::now();
-        assert_eq!(fence.active(token).unwrap_err().to_string(), "DATA_FENCE_TIMEOUT");
+        assert_eq!(
+            fence.status(token).unwrap_err().to_string(),
+            "DATA_FENCE_TIMEOUT"
+        );
         assert!(!fence.poll(true, || true).active);
     }
 }

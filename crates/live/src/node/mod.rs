@@ -295,7 +295,7 @@ impl LiveNode {
             );
         }
 
-        let handle = LiveNodeHandle::new();
+        let handle = LiveNodeHandle::new_for_sandbox(config.environment == Environment::Sandbox);
         let runner = AsyncRunner::new();
         runner.bind_senders_for_node(handle.clone());
 
@@ -1532,6 +1532,7 @@ impl LiveNode {
         let publication_fence = self.handle.publication_fence.clone();
         // External bus ingress bypasses the native data FIFO contract.
         if !owns_signals
+            && self.handle.fence_ingress_enabled
             && self.environment() == Environment::Sandbox
             && external_msgbus_rx.is_none()
             && pending_external.is_empty()
