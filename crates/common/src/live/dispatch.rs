@@ -65,6 +65,12 @@ impl<T> DispatchMessage<T> {
         context.with_chain(|| run(self.message.take().expect("message is present")))
     }
 
+    /// Borrows the message without consuming its callback context.
+    #[must_use]
+    pub fn message(&self) -> &T {
+        self.message.as_ref().expect("message is present")
+    }
+
     /// Returns whether this message retains an originating callback root.
     #[must_use]
     pub fn is_rooted(&self) -> bool {

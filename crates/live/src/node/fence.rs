@@ -27,7 +27,7 @@ use nautilus_common::{
     messages::{DataEvent, SystemEvent, system::SocketState},
     signal::Signal,
 };
-use nautilus_model::data::Data;
+use nautilus_model::{data::Data, events::OrderInitialized};
 use parking_lot::Mutex;
 use tokio::sync::{
     Notify,
@@ -148,6 +148,27 @@ impl DataPublicationFence {
         }
         let lease = state.lease(token)?;
         Ok((lease.active, lease.queued))
+    }
+
+    // The token travels on the existing native order tags, not a second
+    // command or a Python-only check. A tagged single submit is admitted at
+    // the runner boundary. Synchronous zero-latency execution then runs on
+    // that owner thread before another DataEvent can be dispatched.
+    pub(super) fn authorize_submit(&self, order: &OrderInitialized) -> anyhow::Result<()> {
+        let mut tokens = order
+            .tags
+            .iter()
+            .flatten()
+            .filter_map(|tag| tag.as_str().strip_prefix("NAUTILUS_DATA_FENCE="));
+        let Some(raw) = tokens.next() else {
+            return Ok(());
+        };
+        anyhow::ensure!(tokens.next().is_none(), "DATA_FENCE_DUPLICATE_TOKEN");
+        let token = raw
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("DATA_FENCE_INVALID_TOKEN"))?;
+        anyhow::ensure!(self.status(token)?.0, "DATA_FENCE_NOT_GRANTED");
+        Ok(())
     }
 
     pub(super) fn release(&self, token: u64) -> anyhow::Result<()> {

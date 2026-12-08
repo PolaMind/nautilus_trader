@@ -121,7 +121,7 @@ use nautilus_execution::client::ExecutionClientAdapter;
 #[cfg(test)]
 use nautilus_model::reports::OrderStatusReport;
 use nautilus_model::{
-    events::OrderEventAny,
+    events::{OrderDenied, OrderEventAny},
     identifiers::{ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId},
     orders::Order,
     reports::ExecutionMassStatus,
@@ -2208,6 +2208,30 @@ impl LiveNode {
     }
 
     fn process_exec_command(&mut self, message: DispatchMessage<TradingCommandMessage>) {
+        if let TradingCommand::SubmitOrder(submit) = message.message().command()
+            && let Err(error) = self
+                .handle
+                .publication_fence
+                .authorize_submit(&submit.order_init)
+        {
+            // Use the same native denial event as RiskEngine, under the
+            // original command context. Never silently drop a queued IOC.
+            let timestamp = self.kernel.generate_timestamp_ns();
+            let event = OrderEventAny::Denied(OrderDenied::new(
+                submit.trader_id,
+                submit.strategy_id,
+                submit.instrument_id,
+                submit.client_order_id,
+                error.to_string().as_str().into(),
+                UUID4::new(),
+                timestamp,
+                timestamp,
+            ));
+            message.dispatch(|_| {
+                msgbus::send_order_event(MessagingSwitchboard::exec_engine_process(), event);
+            });
+            return;
+        }
         message.dispatch_trading(|message| {
             if message.endpoint() == MessagingSwitchboard::exec_engine_execute() {
                 self.observe_exec_command_before_dispatch(message.command());
