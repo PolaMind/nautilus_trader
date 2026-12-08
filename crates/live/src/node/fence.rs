@@ -27,8 +27,9 @@ use nautilus_common::{
     messages::{DataEvent, SystemEvent, system::SocketState},
     signal::Signal,
 };
-use nautilus_model::{data::Data, events::OrderInitialized};
+use nautilus_model::data::Data;
 use parking_lot::Mutex;
+use ustr::Ustr;
 use tokio::sync::{
     Notify,
     mpsc::{UnboundedSender, error::SendError},
@@ -154,15 +155,20 @@ impl DataPublicationFence {
     // command or a Python-only check. A tagged single submit is admitted at
     // the runner boundary. Synchronous zero-latency execution then runs on
     // that owner thread before another DataEvent can be dispatched.
-    pub(super) fn authorize_submit(&self, order: &OrderInitialized) -> anyhow::Result<()> {
-        let mut tokens = order
-            .tags
+    pub(super) fn authorize_submit(
+        &self,
+        tags: Option<&[Ustr]>,
+        running: bool,
+    ) -> anyhow::Result<()> {
+        let mut tokens = tags
             .iter()
+            .copied()
             .flatten()
             .filter_map(|tag| tag.as_str().strip_prefix("NAUTILUS_DATA_FENCE="));
         let Some(raw) = tokens.next() else {
             return Ok(());
         };
+        anyhow::ensure!(running, "DATA_FENCE_NODE_NOT_RUNNING");
         anyhow::ensure!(tokens.next().is_none(), "DATA_FENCE_DUPLICATE_TOKEN");
         let token = raw
             .parse::<u64>()
@@ -323,6 +329,28 @@ mod tests {
             };
             custom.data.as_any().downcast_ref::<Signal>().unwrap().value.clone()
         })
+    }
+
+    #[test]
+    fn data_fence_submit_requires_current_grant() {
+        let fence = DataPublicationFence::default();
+        fence.enable();
+        let token = fence.request(2, 5_000, "invalid").unwrap();
+        let tag = Ustr::from(&format!("NAUTILUS_DATA_FENCE={token}"));
+        assert!(fence.authorize_submit(Some(&[tag]), true).is_err());
+        assert!(fence.poll(true, || true).active);
+        assert!(fence.authorize_submit(Some(&[tag]), true).is_ok());
+        assert!(fence.authorize_submit(Some(&[tag, tag]), true).is_err());
+        assert!(fence.authorize_submit(Some(&[tag]), false).is_err());
+        fence.release(token).unwrap();
+        assert!(fence.authorize_submit(Some(&[tag]), true).is_err());
+        let next = fence.request(2, 5_000, "invalid").unwrap();
+        assert!(fence.poll(true, || true).active);
+        assert!(fence.authorize_submit(Some(&[tag]), true).is_err());
+        let current = Ustr::from(&format!("NAUTILUS_DATA_FENCE={next}"));
+        fence.fail("DATA_FENCE_INVALIDATED");
+        assert!(fence.authorize_submit(Some(&[current]), true).is_err());
+        assert!(fence.authorize_submit(None, true).is_ok());
     }
 
     #[test]

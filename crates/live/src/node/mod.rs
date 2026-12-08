@@ -2212,7 +2212,10 @@ impl LiveNode {
             && let Err(error) = self
                 .handle
                 .publication_fence
-                .authorize_submit(&submit.order_init)
+                .authorize_submit(
+                    submit.order_init.tags.as_deref(),
+                    self.is_running() && !self.handle.should_stop(),
+                )
         {
             // Use the same native denial event as RiskEngine, under the
             // original command context. Never silently drop a queued IOC.
