@@ -413,7 +413,7 @@ impl HyperliquidWebSocketClient {
                 } else {
                     SocketStateSink::new(on_state)
                 };
-                let handler = Arc::new(move |epoch, msg: Message| {
+                let handler: EpochMessageHandler = Arc::new(move |epoch, msg: Message| {
                     let mut gate = gate.lock();
                     if gate.accept(epoch, msg.as_text() == Some(RECONNECTED)) {
                         message_handler(msg);

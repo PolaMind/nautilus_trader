@@ -2858,6 +2858,37 @@ mod tests {
     }
 
     #[rstest]
+    fn compact_invalidation_signal_contains_last_admitted_revision() {
+        use nautilus_common::signal::Signal;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client_id = ClientId::from("HYPERLIQUID");
+        let instrument_id = btc_perp_id();
+        publish_compact_invalidation(
+            &tx.into(),
+            client_id,
+            instrument_id,
+            (7, 3),
+            "INVALID_BOOK",
+        );
+        let DataEvent::Data(Data::Custom(custom)) = rx.try_recv().unwrap() else {
+            panic!("expected an ordered custom data event");
+        };
+        let signal = custom.data.as_any().downcast_ref::<Signal>().unwrap();
+        assert_eq!(signal.name.as_str(), "hyperliquid_book_invalidated");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&signal.value).unwrap(),
+            serde_json::json!({
+                "client_id": client_id.to_string(),
+                "instrument_id": instrument_id.to_string(),
+                "source_revision": [7, 3],
+                "reason": "INVALID_BOOK",
+            })
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
     fn test_candle_to_bar_uses_causal_initialization_timestamp() {
         let candle = HyperliquidCandle {
             timestamp: 1_700_000_000_000,

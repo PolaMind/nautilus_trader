@@ -3040,6 +3040,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn compact_transport_loss_retires_queued_book_before_reconnect() {
+        use super::super::messages::WsCompactBookData;
+
         let mut handler = compact_handler();
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.raw_rx = raw_rx;

@@ -157,6 +157,7 @@ impl BookSyncTracker {
             if let Some(book) = books.get_mut(&id)
                 && let Some(revision) = book.published_revision.take()
             {
+                let _ = book.sync.gap();
                 invalidate(id, revision);
             }
         }
@@ -476,10 +477,10 @@ mod tests {
         tracker.invalidate_compact(None, |id, revision| invalidated.push((id, revision)));
         assert_eq!(invalidated, vec![(id, (1, 2))]);
 
-        tracker.reset_on_reconnect();
         tracker.record_compact(id, false, Some((1, 3)), now, |_, _| {
             panic!("retired update cannot restore synchronization");
         });
+        tracker.reset_on_reconnect();
         tracker.record_compact(id, true, Some((2, 1)), now, |deltas, _| {
             assert!(deltas);
         });
