@@ -1500,6 +1500,48 @@ fn test_process_book_delta(
 }
 
 #[rstest]
+#[case(false)]
+#[case(true)]
+fn test_source_revision_survives_complete_live_batch(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    #[case] buffer_deltas: bool,
+) {
+    let _ = stub_msgbus;
+    let instrument_id = audusd_sim.id;
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    let config = DataEngineConfig {
+        buffer_deltas,
+        ..DataEngineConfig::default()
+    };
+    let mut data_engine = DataEngine::new(clock, cache, Some(config));
+    let (handler, saver) = get_typed_message_saving_handler::<OrderBookDeltas>(None);
+    let topic = switchboard::get_book_deltas_topic(instrument_id);
+    msgbus::subscribe_book_deltas(topic.into(), handler, None);
+
+    let f_last = RecordFlag::F_LAST as u8;
+    let mut batch = OrderBookDeltas::new(
+        instrument_id,
+        vec![
+            delta_with_flag(instrument_id, 1_000, 0),
+            delta_with_flag(instrument_id, 1_000, f_last),
+        ],
+    );
+    batch.source_revision = Some((17, 1));
+    data_engine.process_data(Data::BookDeltas(Box::new(batch.clone())));
+    assert_eq!(saver.get_messages()[0].source_revision, Some((17, 1)));
+    if buffer_deltas {
+        data_engine.process_data(Data::BookDelta(delta_with_flag(instrument_id, 2_000, 0)));
+        batch.source_revision = Some((17, 2));
+        data_engine.process_data(Data::BookDeltas(Box::new(batch)));
+        let messages = saver.get_messages();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[1].source_revision.is_none());
+    }
+}
+
+#[rstest]
 fn test_process_book_delta_buffers_until_f_last(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,

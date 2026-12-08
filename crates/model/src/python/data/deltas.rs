@@ -86,6 +86,13 @@ impl OrderBookDeltas {
         self.is_snapshot()
     }
 
+    /// Adapter-local (baseline epoch, observation sequence), if provided.
+    #[getter]
+    #[pyo3(name = "source_revision")]
+    fn py_source_revision(&self) -> Option<(u64, u64)> {
+        self.source_revision
+    }
+
     #[getter]
     #[pyo3(name = "sequence")]
     fn py_sequence(&self) -> u64 {
@@ -118,14 +125,19 @@ impl OrderBookDeltas {
             .map(|d| to_dict_pyo3(py, d))
             .collect::<PyResult<_>>()?;
         let py_list = PyList::new(py, delta_dicts)?;
-        (reconstruct, (self.instrument_id, py_list)).into_py_any(py)
+        (
+            reconstruct,
+            (self.instrument_id, py_list, self.source_revision),
+        )
+            .into_py_any(py)
     }
 
     #[staticmethod]
-    #[pyo3(name = "_from_dicts")]
+    #[pyo3(name = "_from_dicts", signature = (instrument_id, delta_dicts, source_revision=None))]
     fn py_from_dicts(
         instrument_id: InstrumentId,
         delta_dicts: Vec<pyo3::Py<pyo3::types::PyDict>>,
+        source_revision: Option<(u64, u64)>,
     ) -> PyResult<Self> {
         use nautilus_core::python::serialization::from_dict_pyo3;
         let deltas: Vec<OrderBookDelta> = pyo3::Python::attach(|py| {
@@ -134,6 +146,8 @@ impl OrderBookDeltas {
                 .map(|d| from_dict_pyo3(py, d))
                 .collect::<PyResult<_>>()
         })?;
-        Self::new_checked(instrument_id, deltas).map_err(to_pyvalue_err)
+        let mut batch = Self::new_checked(instrument_id, deltas).map_err(to_pyvalue_err)?;
+        batch.source_revision = source_revision;
+        Ok(batch)
     }
 }

@@ -20,7 +20,7 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -744,6 +744,7 @@ impl FeedHandler {
         stream.output_gate.lock().close();
         stream.output_gate = SnapshotGate::default();
         stream.book = None;
+        stream.source_revision = None;
         stream.confirmed = false;
         stream.desired = subscribe;
 
@@ -835,13 +836,35 @@ impl FeedHandler {
             let Some(book) = &stream.book else {
                 return Ok(None);
             };
-            let deltas = parse_ws_order_book_deltas(&book.data, instrument, ts_init)?;
+            let mut deltas = parse_ws_order_book_deltas(&book.data, instrument, ts_init)?;
             let depth = self
                 .depth_subs
                 .contains(&coin)
                 .then(|| parse_ws_order_book_depth(&book.data, instrument, ts_init))
                 .transpose()?
                 .map(Box::new);
+            // Allocate only on a successfully decoded, real wire baseline.
+            // A process-wide epoch prevents aliases after handler replacement,
+            // reconnect, unsubscribe/resubscribe, and unsolicited snapshots.
+            let revision = if is_snapshot {
+                let epoch = NEXT_COMPACT_SOURCE_EPOCH
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                        value.checked_add(1)
+                    })
+                    .map_err(|_| anyhow::anyhow!("Compact source epoch exhausted"))?;
+                (epoch, 1)
+            } else {
+                let (epoch, seq) = stream
+                    .source_revision
+                    .ok_or_else(|| anyhow::anyhow!("Missing compact source baseline"))?;
+                (
+                    epoch,
+                    seq.checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("Compact source sequence exhausted"))?,
+                )
+            };
+            stream.source_revision = Some(revision);
+            deltas.source_revision = Some(revision);
             Ok(Some(NautilusWsMessage::CompactBook {
                 deltas,
                 depth,
@@ -854,6 +877,7 @@ impl FeedHandler {
             Ok(message) => message,
             Err(e) => {
                 stream.book = None;
+                stream.source_revision = None;
                 stream.confirmed = false;
                 log::warn!("Invalid compact book for {}: {e}", instrument.id());
                 Some(NautilusWsMessage::BookInvalid {
@@ -1909,9 +1933,13 @@ async fn wait_for_candle_deadline(clock: &AtomicTime, deadline: Option<UnixNanos
     }
 }
 
+// Adapter-local identity, deliberately not the venue sequence or request generation.
+static NEXT_COMPACT_SOURCE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Default)]
 struct CompactBookStream {
     book: Option<CompactBook>,
+    source_revision: Option<(u64, u64)>,
     desired: bool,
     confirmed: bool,
     generation: u64,
@@ -2815,11 +2843,31 @@ pub(super) mod tests {
         assert!(
             matches!(&snapshot, Some(NautilusWsMessage::CompactBook { is_snapshot: true, deltas, .. }) if deltas.deltas.len() == 3)
         );
+        let Some(NautilusWsMessage::CompactBook { deltas, .. }) = snapshot else {
+            panic!("expected compact snapshot");
+        };
+        let (epoch, seq) = deltas.source_revision.unwrap();
+        assert!(epoch > 0);
+        assert_eq!(seq, 1);
         let updated =
             handler.handle_compact_book(WsCompactBookData::Update(update), UnixNanos::default());
         assert!(
             matches!(&updated, Some(NautilusWsMessage::CompactBook { is_snapshot: false, deltas, .. }) if deltas.deltas[1].order.size == Quantity::from("2"))
         );
+        let Some(NautilusWsMessage::CompactBook { deltas, .. }) = updated else {
+            panic!("expected compact update");
+        };
+        assert_eq!(deltas.source_revision, Some((epoch, 2)));
+        assert_eq!(deltas.sequence, 0); // No synthetic venue sequence.
+        let Some(NautilusWsMessage::CompactBook { deltas, .. }) = handler.handle_compact_book(
+            WsCompactBookData::Snapshot(one_level_book()),
+            UnixNanos::default(),
+        ) else {
+            panic!("expected replacement compact baseline");
+        };
+        let (next_epoch, seq) = deltas.source_revision.unwrap();
+        assert!(next_epoch > epoch);
+        assert_eq!(seq, 1);
 
         handler.prepare_compact_request(&unsubscribe);
         assert!(
@@ -2864,6 +2912,10 @@ pub(super) mod tests {
                 UnixNanos::default(),
             )
             .unwrap();
+        let old_revision = match &old {
+            NautilusWsMessage::CompactBook { deltas, .. } => deltas.source_revision.unwrap(),
+            _ => panic!("expected old compact baseline"),
+        };
         handler.send(old).unwrap();
         let invalid = serde_json::from_value(json!({
             "c":"BTC","t":1_700_000_000_001_u64,"r":[[9],[]],"l":[[],[]],
@@ -2928,6 +2980,7 @@ pub(super) mod tests {
             )
             .unwrap();
         let NautilusWsMessage::CompactBook {
+            deltas,
             is_snapshot,
             output_gate,
             ..
@@ -2936,6 +2989,9 @@ pub(super) mod tests {
             panic!("expected replacement snapshot");
         };
         assert!(!output_gate.lock().is_closed());
+        let (epoch, ordinal) = deltas.source_revision.unwrap();
+        assert!(epoch > old_revision.0);
+        assert_eq!(ordinal, 1);
         let mut published = false;
         tracker.record_compact(id, is_snapshot, Instant::now(), |deltas, _| {
             published = deltas;

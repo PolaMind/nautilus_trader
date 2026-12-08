@@ -4121,6 +4121,8 @@ class OrderBookDeltas:
     @property
     def is_snapshot(self) -> bool: ...
     @property
+    def source_revision(self) -> tuple[int, int] | None: ...
+    @property
     def sequence(self) -> int: ...
     @property
     def ts_event(self) -> int: ...
@@ -4131,7 +4133,9 @@ class OrderBookDeltas:
     def __reduce__(self) -> typing.Any: ...
     @staticmethod
     def _from_dicts(
-        instrument_id: InstrumentId, delta_dicts: typing.Sequence[dict]
+        instrument_id: InstrumentId,
+        delta_dicts: typing.Sequence[dict],
+        source_revision: tuple[int, int] | None = None,
     ) -> OrderBookDeltas: ...
 
 @typing.final

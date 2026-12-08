@@ -136,6 +136,21 @@ impl DataEngine {
     pub(super) fn handle_deltas(&mut self, deltas: &OrderBookDeltas) {
         if self.config.buffer_deltas {
             let instrument_id = deltas.instrument_id;
+            // Preserve source identity only when the original batch is one
+            // complete event and no earlier fragments are merged into it.
+            // Rebatching must never manufacture continuity evidence.
+            let source_revision = deltas.source_revision.filter(|_| {
+                !self.buffered_deltas_map.contains_key(&instrument_id)
+                    && deltas.deltas.last().is_some_and(|last| {
+                        RecordFlag::F_LAST.matches(last.flags)
+                    })
+                    && deltas
+                        .deltas
+                        .iter()
+                        .filter(|delta| RecordFlag::F_LAST.matches(delta.flags))
+                        .count()
+                        == 1
+            });
 
             for delta in &deltas.deltas {
                 let is_last = RecordFlag::F_LAST.matches(delta.flags);
@@ -146,6 +161,7 @@ impl DataEngine {
                         .buffered_deltas_map
                         .remove(&instrument_id)
                         .expect("buffered deltas exist");
+                    deltas_to_publish.source_revision = source_revision;
                     let topic = switchboard::get_book_deltas_topic(instrument_id);
                     msgbus::publish_deltas(topic, &deltas_to_publish);
                     self.reclaim_deltas_frame(mem::take(&mut deltas_to_publish.deltas));

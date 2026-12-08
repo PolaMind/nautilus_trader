@@ -55,6 +55,12 @@ pub struct OrderBookDeltas {
     pub ts_event: UnixNanos,
     /// UNIX timestamp (nanoseconds) when the instance was created.
     pub ts_init: UnixNanos,
+    /// Optional adapter-local (baseline epoch, observation sequence).
+    ///
+    /// Not a venue sequence, order identity, or cross-process identifier.
+    /// Only a proven complete source event may carry this metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<(u64, u64)>,
 }
 
 impl OrderBookDeltas {
@@ -118,6 +124,7 @@ impl OrderBookDeltas {
             sequence,
             ts_event,
             ts_init,
+            source_revision: None,
         })
     }
 
@@ -326,6 +333,7 @@ mod tests {
         assert_eq!(expected.sequence, actual.sequence);
         assert_eq!(expected.ts_event, actual.ts_event);
         assert_eq!(expected.ts_init, actual.ts_init);
+        assert_eq!(expected.source_revision, actual.source_revision);
         assert_eq!(expected.deltas.len(), actual.deltas.len());
 
         for (expected_delta, actual_delta) in expected.deltas.iter().zip(&actual.deltas) {
@@ -618,6 +626,24 @@ mod tests {
         let deserialized = OrderBookDeltas::from_json_bytes(serialized.as_ref()).unwrap();
 
         assert_order_book_deltas_fields(&deltas, &deserialized);
+    }
+
+    #[rstest]
+    fn test_source_revision_roundtrip() {
+        let mut deltas = create_test_deltas();
+        assert!(deltas.source_revision.is_none());
+        deltas.source_revision = Some((7, 3));
+        let json = deltas.to_json_bytes().unwrap();
+        let msgpack = deltas.to_msgpack_bytes().unwrap();
+        assert_order_book_deltas_fields(
+            &deltas,
+            &OrderBookDeltas::from_json_bytes(json.as_ref()).unwrap(),
+        );
+        assert_order_book_deltas_fields(
+            &deltas,
+            &OrderBookDeltas::from_msgpack_bytes(msgpack.as_ref()).unwrap(),
+        );
+        assert_order_book_deltas_fields(&deltas, &deltas.clone());
     }
 
     #[rstest]

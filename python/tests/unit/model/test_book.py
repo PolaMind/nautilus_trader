@@ -393,6 +393,25 @@ def test_order_book_deltas_is_snapshot_is_read_only(
         deltas.is_snapshot = False
 
 
+@pytest.mark.parametrize("source_revision", [None, (7, 3)])
+def test_order_book_deltas_source_revision_pickle(
+    audusd_id: InstrumentId,
+    bid_order: object,
+    source_revision: tuple[int, int] | None,
+) -> None:
+    delta = OrderBookDelta(audusd_id, BookAction.ADD, bid_order, 0, 11, 0, 0)
+    assert OrderBookDeltas(audusd_id, [delta]).source_revision is None
+    batch = OrderBookDeltas._from_dicts(
+        audusd_id, [OrderBookDelta.to_dict(delta)], source_revision,
+    )
+    restored = pickle.loads(pickle.dumps(batch))
+    assert restored.source_revision == source_revision
+    assert restored.sequence == 11
+    assert restored.deltas == [delta]
+    with pytest.raises(AttributeError):
+        batch.source_revision = (9, 1)
+
+
 def test_order_book_deltas_pickle_roundtrip(
     audusd_id: InstrumentId,
     bid_order: object,
