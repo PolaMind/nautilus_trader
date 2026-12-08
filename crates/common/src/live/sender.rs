@@ -15,9 +15,30 @@
 
 //! Message senders for standalone clients and live runtime dispatch.
 
-use std::thread::{self, ThreadId};
+use std::{
+    fmt::Debug,
+    sync::Arc,
+    thread::{self, ThreadId},
+};
 
 use super::dispatch::DispatchMessage;
+
+/// Optional admission observer for a live dispatch channel.
+///
+/// Implementations must enqueue the original message exactly once, preserve
+/// callback ancestry, and never wait for the runner to dispatch a message.
+pub trait DispatchIngress<T>: Debug + Send + Sync {
+    /// Enqueues the original message.
+    ///
+    /// # Errors
+    /// Returns the original channel error if the receiver is closed.
+    fn send(
+        &self,
+        message: T,
+        sender: &tokio::sync::mpsc::UnboundedSender<DispatchMessage<T>>,
+        owner: ThreadId,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<DispatchMessage<T>>>;
+}
 
 /// A message sender which preserves callback ancestry when bound to a live runtime.
 ///
@@ -40,6 +61,22 @@ impl<T> DispatchSender<T> {
             channel: DispatchChannel::Dispatch {
                 sender,
                 owner: thread::current().id(),
+                ingress: None,
+            },
+        }
+    }
+
+    /// Binds a channel with an admission observer shared by sender clones.
+    #[must_use]
+    pub fn with_ingress(
+        sender: tokio::sync::mpsc::UnboundedSender<DispatchMessage<T>>,
+        ingress: Arc<dyn DispatchIngress<T>>,
+    ) -> Self {
+        Self {
+            channel: DispatchChannel::Dispatch {
+                sender,
+                owner: thread::current().id(),
+                ingress: Some(ingress),
             },
         }
     }
@@ -62,9 +99,14 @@ impl<T> DispatchSender<T> {
             DispatchChannel::Plain(sender) => sender
                 .send(message)
                 .map_err(|e| tokio::sync::mpsc::error::SendError(e.0.into())),
-            DispatchChannel::Dispatch { sender, owner } => {
-                sender.send(DispatchMessage::new(message, *owner))
-            }
+            DispatchChannel::Dispatch {
+                sender,
+                owner,
+                ingress,
+            } => match ingress {
+                Some(ingress) => ingress.send(message, sender, *owner),
+                None => sender.send(DispatchMessage::new(message, *owner)),
+            },
         }
     }
 
@@ -97,9 +139,14 @@ impl<T> Clone for DispatchSender<T> {
     fn clone(&self) -> Self {
         let channel = match &self.channel {
             DispatchChannel::Plain(sender) => DispatchChannel::Plain(sender.clone()),
-            DispatchChannel::Dispatch { sender, owner } => DispatchChannel::Dispatch {
+            DispatchChannel::Dispatch {
+                sender,
+                owner,
+                ingress,
+            } => DispatchChannel::Dispatch {
                 sender: sender.clone(),
                 owner: *owner,
+                ingress: ingress.clone(),
             },
         };
 
@@ -121,5 +168,6 @@ enum DispatchChannel<T> {
     Dispatch {
         sender: tokio::sync::mpsc::UnboundedSender<DispatchMessage<T>>,
         owner: ThreadId,
+        ingress: Option<Arc<dyn DispatchIngress<T>>>,
     },
 }

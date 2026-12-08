@@ -18,7 +18,10 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
-use super::metrics::{RunnerMetrics, RunnerMetricsSnapshot};
+use super::{
+    fence::DataPublicationFence,
+    metrics::{RunnerMetrics, RunnerMetricsSnapshot},
+};
 
 const STOP_REQUESTED: u8 = 1 << 7;
 const STATE_MASK: u8 = !STOP_REQUESTED;
@@ -117,6 +120,7 @@ pub(super) enum RunningTransition {
 pub struct LiveNodeHandle {
     control: Arc<AtomicU8>,
     pub(crate) metrics: Arc<RunnerMetrics>,
+    pub(crate) publication_fence: Arc<DataPublicationFence>,
 }
 
 impl Default for LiveNodeHandle {
@@ -132,6 +136,7 @@ impl LiveNodeHandle {
         Self {
             control: Arc::new(AtomicU8::new(NodeState::Idle.as_u8())),
             metrics: Arc::new(RunnerMetrics::default()),
+            publication_fence: Arc::new(DataPublicationFence::default()),
         }
     }
 
@@ -192,6 +197,56 @@ impl LiveNodeHandle {
     #[must_use]
     pub fn metrics_snapshot(&self) -> RunnerMetricsSnapshot {
         self.metrics.snapshot()
+    }
+
+    /// Requests a bounded publication fence on the hosted Sandbox owner thread.
+    /// Poll `data_fence_active` before reading the frozen view or submitting.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported nodes, invalid limits or busy fences.
+    pub fn request_data_fence(
+        &self,
+        max_events: usize,
+        timeout_ms: u64,
+        abort_signal: &str,
+    ) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            self.is_running() && !self.should_stop(),
+            "DATA_FENCE_NODE_NOT_RUNNING"
+        );
+        self.publication_fence.request(max_events, timeout_ms, abort_signal)
+    }
+
+    /// Returns whether the fence was granted and remains valid.
+    ///
+    /// # Errors
+    /// Returns an error for a stale token, failed fence or stopped node.
+    pub fn data_fence_active(&self, token: u64) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            self.is_running() && !self.should_stop(),
+            "DATA_FENCE_NODE_NOT_RUNNING"
+        );
+        self.publication_fence.active(token)
+    }
+
+    /// Releases a granted valid fence, allowing the original FIFO to drain.
+    ///
+    /// # Errors
+    /// Returns an error if invalid, expired or not granted.
+    pub fn release_data_fence(&self, token: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.is_running() && !self.should_stop(),
+            "DATA_FENCE_NODE_NOT_RUNNING"
+        );
+        self.publication_fence.release(token)
+    }
+
+    /// Aborts the lease permanently for this node's fence owner.
+    ///
+    /// # Errors
+    /// Returns an error for an unrelated token or non-owner thread.
+    pub fn abort_data_fence(&self, token: u64) -> anyhow::Result<()> {
+        self.publication_fence.abort(token)
     }
 
     /// Signals the node to stop.

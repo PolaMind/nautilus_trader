@@ -149,6 +149,7 @@ use crate::{
 pub mod builder;
 pub mod config;
 
+mod fence;
 mod metrics;
 mod queue;
 mod reconciliation;
@@ -1528,6 +1529,15 @@ impl LiveNode {
         let mut dispatches_since_yield = 0_usize;
         let mut skip_time = false;
         let mut skip_data = false;
+        let publication_fence = self.handle.publication_fence.clone();
+        // External bus ingress bypasses the native data FIFO contract.
+        if !owns_signals
+            && self.environment() == Environment::Sandbox
+            && external_msgbus_rx.is_none()
+            && pending_external.is_empty()
+        {
+            publication_fence.enable();
+        }
 
         let dispatch_result = loop {
             let callbacks_pending = match drain_callbacks().await {
@@ -1551,6 +1561,20 @@ impl LiveNode {
             let commands_empty = receivers.data_cmd.is_empty();
             let poll_time = !skip_time || (receivers.data_evt.is_empty() && commands_empty);
             let poll_data = !skip_data || commands_empty;
+            let fence = publication_fence.poll(is_running && !stop_handle.should_stop(), || {
+                !callbacks_pending
+                    && receivers.data_evt.is_empty()
+                    && receivers.data_cmd.is_empty()
+                    && receivers.time_evt.is_empty()
+                    && receivers.system_evt.is_empty()
+                    && receivers.system_cmd.is_empty()
+                    && receivers.exec_evt.is_empty()
+                    && receivers.exec_cmd.is_empty()
+                    && open_order_report_task.is_none()
+                    && targeted_order_report_task.is_none()
+                    && position_report_task.is_none()
+            });
+            let fence_active = fence.active;
 
             tokio::select! {
                 biased;
@@ -1575,6 +1599,13 @@ impl LiveNode {
                 }, if self.state() == NodeState::ShuttingDown => {
                     break Ok(());
                 }
+                () = publication_fence.changed() => {},
+                () = async {
+                    match fence.deadline {
+                        Some(deadline) => dst::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if fence.deadline.is_some() => {},
                 () = std::future::ready(()), if callbacks_pending => {},
                 result = async {
                     match open_order_report_task.as_mut() {
@@ -1681,7 +1712,7 @@ impl LiveNode {
 
                 // Maintenance dispatcher (before event processing to avoid
                 // starvation). See module docs for design rationale.
-                _ = maintenance_timer.tick(), if is_running => {
+                _ = maintenance_timer.tick(), if is_running && !fence_active => {
                     let maintenance_start = dst::time::Instant::now();
                     metrics.publish_queue_depths(
                         RunnerChannelQueueDepths::from_receivers(
@@ -1760,7 +1791,7 @@ impl LiveNode {
                 // ordered ahead of data events so a strategy action (cancel,
                 // submit, etc.) is not delayed behind a market data backlog
                 // when the biased select polls receivers each iteration.
-                Some(handler) = receivers.time_evt.recv(), if poll_time => {
+                Some(handler) = receivers.time_evt.recv(), if poll_time && !fence_active => {
                     skip_time = true;
                     let dispatch_start = dst::time::Instant::now();
                     let dispatched = AsyncRunner::handle_time_event(handler);
@@ -1795,6 +1826,7 @@ impl LiveNode {
                         log::debug!("Residual system command: {command}");
                         residual_events += 1;
                     }
+                    publication_fence.fail("DATA_FENCE_SYSTEM_COMMAND");
                     command.dispatch(|command| self.process_system_command(command));
                 }
                 Some(evt) = receivers.exec_evt.recv() => {
@@ -1856,7 +1888,7 @@ impl LiveNode {
                         metrics_start,
                     );
                 }
-                Some(evt) = receivers.data_evt.recv(), if poll_data => {
+                Some(evt) = receivers.data_evt.recv(), if poll_data && !fence_active => {
                     skip_time = false;
                     skip_data = true;
                     let dispatch_start = dst::time::Instant::now();
@@ -1873,7 +1905,7 @@ impl LiveNode {
                         metrics_start,
                     );
                 }
-                Some(cmd) = receivers.data_cmd.recv() => {
+                Some(cmd) = receivers.data_cmd.recv(), if !fence_active => {
                     skip_time = false;
                     skip_data = false;
                     let dispatch_start = dst::time::Instant::now();
@@ -1899,6 +1931,7 @@ impl LiveNode {
             }
         };
 
+        publication_fence.fail("DATA_FENCE_NODE_STOPPED");
         if residual_events > 0 {
             log::debug!("Processed {residual_events} residual events during shutdown");
         }
