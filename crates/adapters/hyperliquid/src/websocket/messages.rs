@@ -1814,6 +1814,12 @@ pub enum NautilusWsMessage {
         instrument_id: InstrumentId,
         output_gate: Option<SnapshotGate>,
     },
+    /// A compact stream was retired before a new source baseline is available.
+    /// None means the affected instrument cannot be isolated.
+    CompactBookInvalidated {
+        instrument_id: Option<InstrumentId>,
+        reason: &'static str,
+    },
     /// Parsed candle/bar.
     Candle(Bar),
     /// Mark price update.

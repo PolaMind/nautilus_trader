@@ -354,7 +354,20 @@ impl HyperliquidDataClient {
             .compact_book_publications
             .remove(&(instrument_id, stream_use))
         {
-            self.book_sync.retire_compact_publication(&publication);
+            self.book_sync.retire_compact_publication(
+                instrument_id,
+                stream_use,
+                &publication,
+                |id, revision| {
+                    publish_compact_invalidation(
+                        &self.data_sender,
+                        self.client_id,
+                        id,
+                        revision,
+                        "UNSUBSCRIBED",
+                    );
+                },
+            );
         }
 
         let ws = self.ws_client.clone();
@@ -371,6 +384,15 @@ impl HyperliquidDataClient {
             publication.cancel();
         }
 
+        self.book_sync.invalidate_compact(None, |id, revision| {
+            publish_compact_invalidation(
+                &self.data_sender,
+                self.client_id,
+                id,
+                revision,
+                "CLIENT_RESET",
+            );
+        });
         self.book_sync.clear();
     }
 
@@ -657,6 +679,7 @@ impl HyperliquidDataClient {
             .context("failed to connect to Hyperliquid WebSocket")?;
 
         let data_sender = self.data_sender.clone();
+        let client_id = self.client_id;
         let cancellation_token = self.cancellation_token.clone();
         let stream_health = Arc::clone(&self.stream_health);
         let book_sync = self.book_sync.clone();
@@ -665,6 +688,9 @@ impl HyperliquidDataClient {
 
         self.session_tasks.spawn(async move {
             log::debug!("Hyperliquid WebSocket consumption loop started");
+            let invalidate = |id, revision, reason| {
+                publish_compact_invalidation(&data_sender, client_id, id, revision, reason);
+            };
 
             loop {
                 tokio::select! {
@@ -731,6 +757,7 @@ impl HyperliquidDataClient {
                                     book_sync.record_compact(
                                         deltas.instrument_id,
                                         is_snapshot,
+                                        deltas.source_revision,
                                         Instant::now(),
                                         |publish_deltas, publish_depth| {
                                             if publish_deltas
@@ -772,6 +799,9 @@ impl HyperliquidDataClient {
                                         continue;
                                     }
 
+                                    book_sync.invalidate_compact(Some(instrument_id), |id, revision| {
+                                        invalidate(id, revision, "INVALID_BOOK");
+                                    });
                                     book::recovery::reject_snapshot(
                                         instrument_id,
                                         &book_sync,
@@ -813,7 +843,15 @@ impl HyperliquidDataClient {
                                         log::error!("Failed to send custom data: {e}");
                                     }
                                 }
+                                NautilusWsMessage::CompactBookInvalidated { instrument_id, reason } => {
+                                    book_sync.invalidate_compact(instrument_id, |id, revision| {
+                                        invalidate(id, revision, reason);
+                                    });
+                                }
                                 NautilusWsMessage::Reconnected => {
+                                    book_sync.invalidate_compact(None, |id, revision| {
+                                        invalidate(id, revision, "RECONNECTED");
+                                    });
                                     log::info!("WebSocket reconnected");
                                     book::recovery::reset_on_reconnect(
                                         &book_sync,
@@ -832,6 +870,9 @@ impl HyperliquidDataClient {
                                 }
                             }
                         } else {
+                            book_sync.invalidate_compact(None, |id, revision| {
+                                invalidate(id, revision, "STREAM_CLOSED");
+                            });
                             log::debug!("WebSocket next_event returned None, stream closed");
                             break;
                         }
@@ -2651,6 +2692,40 @@ pub(crate) fn funding_entry_to_update(
     FundingRateUpdate::new(instrument_id, rate, Some(60), None, ts, ts)
 }
 
+// Use the existing DataEvent -> DataEngine -> Signal bus path, not the
+// independent system-event queue. The payload identifies the exact retired
+// delta revision; it does not modify the managed public order book.
+fn publish_compact_invalidation(
+    sender: &EventSender<DataEvent>,
+    client_id: ClientId,
+    instrument_id: InstrumentId,
+    revision: (u64, u64),
+    reason: &str,
+) {
+    const NAME: &str = "hyperliquid_book_invalidated";
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let value = serde_json::json!({
+        "client_id": client_id.to_string(),
+        "instrument_id": instrument_id.to_string(),
+        "source_revision": revision,
+        "reason": reason,
+    })
+    .to_string();
+    let signal = nautilus_common::signal::Signal::new(Ustr::from(NAME), value, now, now);
+    let data_type = DataType::new(
+        &format!(
+            "Signal{}",
+            nautilus_core::string::conversions::title_case(NAME)
+        ),
+        None,
+        None,
+    );
+    let data = Data::Custom(CustomData::new(Arc::new(signal), data_type));
+    if let Err(e) = sender.send(DataEvent::Data(data)) {
+        log::error!("Failed to publish compact book invalidation: {e}");
+    }
+}
+
 pub(crate) fn candle_to_bar(
     candle: &HyperliquidCandle,
     bar_type: BarType,
@@ -2780,6 +2855,37 @@ mod tests {
 
     fn btc_perp_id() -> InstrumentId {
         InstrumentId::from("BTC-PERP.HYPERLIQUID")
+    }
+
+    #[rstest]
+    fn compact_invalidation_signal_contains_last_admitted_revision() {
+        use nautilus_common::signal::Signal;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client_id = ClientId::from("HYPERLIQUID");
+        let instrument_id = btc_perp_id();
+        publish_compact_invalidation(
+            &tx.into(),
+            client_id,
+            instrument_id,
+            (7, 3),
+            "INVALID_BOOK",
+        );
+        let DataEvent::Data(Data::Custom(custom)) = rx.try_recv().unwrap() else {
+            panic!("expected an ordered custom data event");
+        };
+        let signal = custom.data.as_any().downcast_ref::<Signal>().unwrap();
+        assert_eq!(signal.name.as_str(), "hyperliquid_book_invalidated");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&signal.value).unwrap(),
+            serde_json::json!({
+                "client_id": client_id.to_string(),
+                "instrument_id": instrument_id.to_string(),
+                "source_revision": [7, 3],
+                "reason": "INVALID_BOOK",
+            })
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[rstest]

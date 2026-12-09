@@ -50,12 +50,12 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use nautilus_network::{
-    ConnectionUrl, SocketStateSink,
+    ConnectionUrl, Message, RECONNECTED, SocketState, SocketStateSink,
     http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     websocket::{
-        AuthTracker, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_message_handler,
+        AuthTracker, EpochMessageHandler, SubscriptionState, TransportBackend, WebSocketClient,
+        WebSocketConfig, channel_message_handler,
     },
 };
 use parking_lot::Mutex;
@@ -203,6 +203,42 @@ impl Clone for HyperliquidWebSocketClient {
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
         }
+    }
+}
+
+// This gate is only for ordering the transport-loss marker with ingress.
+// Subscription generations and book synchronization remain owned by the handler.
+#[derive(Debug)]
+struct CompactTransportGate {
+    epoch: u64,
+    connected: bool,
+    ready: bool,
+}
+
+impl Default for CompactTransportGate {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            connected: false,
+            ready: true,
+        }
+    }
+}
+
+impl CompactTransportGate {
+    fn accept(&mut self, epoch: u64, reconnected: bool) -> bool {
+        if !self.connected {
+            return false;
+        }
+        if reconnected {
+            if epoch <= self.epoch {
+                return false;
+            }
+            self.epoch = epoch;
+            self.ready = true;
+            return true;
+        }
+        self.ready && epoch == self.epoch
     }
 }
 
@@ -355,18 +391,51 @@ impl HyperliquidWebSocketClient {
             max_frame_size_bytes: None,
         };
         let connection_rate_keys: Arc<[Ustr]> = Arc::from([self.rate_limits.connection_key()]);
-        let client_result = WebSocketClient::builder()
+        let (epoch_handler, state_sink): (EpochMessageHandler, Option<SocketStateSink>) =
+            if self.book_feed == HyperliquidBookFeed::L2 {
+                // Serialize loss markers with wire ingress. Native connection epochs
+                // prevent a retired reader from reopening or updating this stream.
+                let gate = Arc::new(Mutex::new(CompactTransportGate::default()));
+                let state_gate = Arc::clone(&gate);
+                let state_handler = Arc::clone(&message_handler);
+                let on_state = move |state| {
+                    let mut gate = state_gate.lock();
+                    gate.connected = state == SocketState::Connected;
+                    if !gate.connected {
+                        gate.ready = false;
+                        state_handler(Message::text(super::COMPACT_DISCONNECTED));
+                    }
+                };
+                let sink = if let Some(control) = &self.socket_control {
+                    control.sink_with(on_state)
+                } else if let Some(sink) = self.socket_sink.clone() {
+                    sink.with_callback(on_state)
+                } else {
+                    SocketStateSink::new(on_state)
+                };
+                let handler: EpochMessageHandler = Arc::new(move |epoch, msg: Message| {
+                    let mut gate = gate.lock();
+                    if gate.accept(epoch, msg.as_text() == Some(RECONNECTED)) {
+                        message_handler(msg);
+                    }
+                });
+                (handler, Some(sink))
+            } else {
+                (
+                    Arc::new(move |_, msg| message_handler(msg)),
+                    self.socket_control
+                        .as_ref()
+                        .map(SocketControl::sink)
+                        .or_else(|| self.socket_sink.clone()),
+                )
+            };
+        let client_result = WebSocketClient::epoch_builder()
             .config(cfg)
-            .message_handler(message_handler)
+            .epoch_handler(epoch_handler)
             .rate_limiter(Arc::clone(&self.rate_limits.messages))
             .connection_rate_limiter(Arc::clone(&self.rate_limits.connections))
             .connection_rate_keys(connection_rate_keys)
-            .maybe_state_sink(
-                self.socket_control
-                    .as_ref()
-                    .map(SocketControl::sink)
-                    .or_else(|| self.socket_sink.clone()),
-            )
+            .maybe_state_sink(state_sink)
             .connect()
             .await;
         let client = match client_result {
@@ -3813,6 +3882,24 @@ pub(crate) mod tests {
 
         let topic = subscription_topic(&sub);
         assert_eq!(topic, "candle:BTC:1h");
+    }
+
+    #[rstest]
+    fn compact_transport_gate_rejects_retired_reader_and_early_replacement() {
+        let mut gate = super::CompactTransportGate::default();
+        gate.connected = true;
+        assert!(gate.accept(0, false));
+        gate.connected = false;
+        gate.ready = false;
+        assert!(!gate.accept(0, false));
+        assert!(!gate.accept(1, true));
+        gate.connected = true;
+        assert!(!gate.accept(0, false));
+        assert!(!gate.accept(0, true));
+        assert!(!gate.accept(1, false));
+        assert!(gate.accept(1, true));
+        assert!(!gate.accept(0, false));
+        assert!(gate.accept(1, false));
     }
 
     #[rstest]

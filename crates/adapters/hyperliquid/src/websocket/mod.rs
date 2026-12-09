@@ -28,6 +28,9 @@ pub(crate) mod trades;
 mod l2;
 mod rate_limits;
 
+// Internal transport-loss marker, queued on the same ingress as wire frames.
+pub(crate) const COMPACT_DISCONNECTED: &str = "__HYPERLIQUID_COMPACT_DISCONNECTED__";
+
 pub(crate) const DATA_STREAMS_ENDPOINT: &str = "hyperliquid-data-streams";
 pub(crate) const USER_STREAMS_ENDPOINT: &str = "hyperliquid-user-streams";
 

@@ -569,6 +569,13 @@ impl FeedHandler {
 
                     match raw_msg {
                         Message::Text(text) => {
+                            if text == super::COMPACT_DISCONNECTED {
+                                self.compact_books.clear();
+                                return Some(NautilusWsMessage::CompactBookInvalidated {
+                                    instrument_id: None,
+                                    reason: "DISCONNECTED",
+                                });
+                            }
                             if text == RECONNECTED {
                                 self.compact_books.clear();
                                 log::info!("Received RECONNECTED sentinel");
@@ -742,6 +749,7 @@ impl FeedHandler {
         let stream = self.compact_books.entry(*coin).or_default();
         // Retire outputs already queued before this physical stream is replaced or removed
         stream.output_gate.lock().close();
+        let retired = stream.desired || stream.source_revision.is_some();
         stream.output_gate = SnapshotGate::default();
         stream.book = None;
         stream.source_revision = None;
@@ -753,6 +761,15 @@ impl FeedHandler {
         }
 
         stream.pending.push_back((subscribe, stream.generation));
+        if retired
+            && let Some(instrument) = self.instruments.get(coin)
+            && let Err(e) = self.send(NautilusWsMessage::CompactBookInvalidated {
+                instrument_id: Some(instrument.id()),
+                reason: "STREAM_RETIRED",
+            })
+        {
+            log::error!("Failed to publish compact stream retirement: {e}");
+        }
         Some(*coin)
     }
 
@@ -798,6 +815,12 @@ impl FeedHandler {
 
     fn invalidate_compact_books(&mut self) {
         self.compact_books.clear();
+        if let Err(e) = self.send(NautilusWsMessage::CompactBookInvalidated {
+            instrument_id: None,
+            reason: "INVALID_COMPACT_STREAM",
+        }) {
+            log::error!("Failed to publish compact stream invalidation: {e}");
+        }
 
         // A malformed compressed frame cannot reliably identify its affected coin
         if let Some(client) = &self.client {
@@ -2969,6 +2992,15 @@ pub(super) mod tests {
             panic!("expected compact conversion error");
         };
         assert!(error_gate.lock().is_closed());
+        if !reconnect {
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                NautilusWsMessage::CompactBookInvalidated {
+                    instrument_id: Some(id),
+                    reason: "STREAM_RETIRED",
+                } if id == btc_perp().id()
+            ));
+        }
         assert!(!cancel.is_cancelled());
 
         handler.confirm_compact_request(&sub, "unsubscribe");
@@ -2993,11 +3025,64 @@ pub(super) mod tests {
         assert!(epoch > old_revision.0);
         assert_eq!(ordinal, 1);
         let mut published = false;
-        tracker.record_compact(id, is_snapshot, Instant::now(), |deltas, _| {
-            published = deltas;
-        });
+        tracker.record_compact(
+            id,
+            is_snapshot,
+            deltas.source_revision,
+            Instant::now(),
+            |deltas, _| {
+                published = deltas;
+            },
+        );
         assert!(published);
         assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn compact_transport_loss_retires_queued_book_before_reconnect() {
+        use super::super::messages::WsCompactBookData;
+
+        let mut handler = compact_handler();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = raw_rx;
+        let sub = SubscriptionRequest::L2 {
+            coin: "BTC".into(),
+            n_sig_figs: None,
+            mantissa: None,
+        };
+        handler.subscriptions.mark_subscribe("l2:BTC");
+        handler.prepare_compact_request(&HyperliquidWsRequest::Subscribe {
+            subscription: sub.clone(),
+        });
+        handler.confirm_compact_request(&sub, "subscribe");
+        let Some(NautilusWsMessage::CompactBook { output_gate, .. }) = handler
+            .handle_compact_book(
+                WsCompactBookData::Snapshot(one_level_book()),
+                UnixNanos::default(),
+            )
+        else {
+            panic!("expected compact baseline");
+        };
+        raw_tx
+            .send(Message::Text(super::super::COMPACT_DISCONNECTED.into()))
+            .unwrap();
+        assert!(matches!(
+            handler.next().await,
+            Some(NautilusWsMessage::CompactBookInvalidated {
+                instrument_id: None,
+                reason: "DISCONNECTED",
+            })
+        ));
+        assert!(output_gate.lock().is_closed());
+        assert!(handler.compact_books.is_empty());
+        assert!(
+            handler
+                .handle_compact_book(
+                    WsCompactBookData::Snapshot(one_level_book()),
+                    UnixNanos::default(),
+                )
+                .is_none()
+        );
     }
 
     fn btc_active_spot_asset_ctx() -> WsActiveAssetCtxData {

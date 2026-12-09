@@ -3183,6 +3183,7 @@ impl HyperliquidExecutionClient {
                         | NautilusWsMessage::CompactBook { .. }
                         | NautilusWsMessage::Depth(_)
                         | NautilusWsMessage::BookInvalid { .. }
+                        | NautilusWsMessage::CompactBookInvalidated { .. }
                         | NautilusWsMessage::Candle(_)
                         | NautilusWsMessage::MarkPrice(_)
                         | NautilusWsMessage::IndexPrice(_)
