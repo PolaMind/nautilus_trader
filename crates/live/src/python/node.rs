@@ -175,6 +175,37 @@ impl PyLiveNodeHandle {
         self.inner.stop();
     }
 
+    /// Requests a publication fence on the hosted Sandbox owner thread.
+    #[pyo3(name = "request_data_fence")]
+    fn py_request_data_fence(
+        &self,
+        max_events: usize,
+        timeout_ms: u64,
+        abort_signal: &str,
+    ) -> PyResult<u64> {
+        self.inner
+            .request_data_fence(max_events, timeout_ms, abort_signal)
+            .map_err(to_pyruntime_err)
+    }
+
+    /// Returns (granted, queued data events) for a valid requested fence.
+    #[pyo3(name = "data_fence_status")]
+    fn py_data_fence_status(&self, token: u64) -> PyResult<(bool, usize)> {
+        self.inner.data_fence_status(token).map_err(to_pyruntime_err)
+    }
+
+    /// Releases a valid fence and resumes the original data FIFO.
+    #[pyo3(name = "release_data_fence")]
+    fn py_release_data_fence(&self, token: u64) -> PyResult<()> {
+        self.inner.release_data_fence(token).map_err(to_pyruntime_err)
+    }
+
+    /// Fails the fence permanently and resumes ingress.
+    #[pyo3(name = "abort_data_fence")]
+    fn py_abort_data_fence(&self, token: u64) -> PyResult<()> {
+        self.inner.abort_data_fence(token).map_err(to_pyruntime_err)
+    }
+
     /// Returns whether a stop has been requested.
     #[getter]
     #[pyo3(name = "is_stopping")]

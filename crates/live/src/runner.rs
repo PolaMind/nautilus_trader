@@ -339,11 +339,32 @@ impl AsyncRunner {
             #[cfg(feature = "node")]
             node_handle: sender.node_handle.clone(),
         }));
-        replace_system_event_sender(EventSender::new(self.system_evt_tx.clone()));
+        #[cfg(feature = "node")]
+        let (data_events, system_events) = if let Some(handle) = sender
+            .node_handle
+            .as_ref()
+            .filter(|handle| handle.fence_ingress_enabled)
+        {
+            (
+                EventSender::with_ingress(self.data_evt_tx.clone(), handle.publication_fence.clone()),
+                EventSender::with_ingress(self.system_evt_tx.clone(), handle.publication_fence.clone()),
+            )
+        } else {
+            (
+                EventSender::new(self.data_evt_tx.clone()),
+                EventSender::new(self.system_evt_tx.clone()),
+            )
+        };
+        #[cfg(not(feature = "node"))]
+        let (data_events, system_events) = (
+            EventSender::new(self.data_evt_tx.clone()),
+            EventSender::new(self.system_evt_tx.clone()),
+        );
+        replace_system_event_sender(system_events);
         replace_system_command_sender(DispatchSender::new(self.system_cmd_tx.clone()));
         replace_exec_event_sender(EventSender::new(self.exec_evt_tx.clone()));
         replace_exec_cmd_sender(Arc::new(AsyncTradingCommandSender::new(self.exec_cmd_tx.clone())));
-        replace_data_event_sender(EventSender::new(self.data_evt_tx.clone()));
+        replace_data_event_sender(data_events);
         replace_data_cmd_sender(Arc::new(sender));
     }
 
