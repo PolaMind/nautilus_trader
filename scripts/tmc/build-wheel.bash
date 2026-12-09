@@ -38,6 +38,9 @@ export CARGO_PROFILE_RELEASE_LTO=thin
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
 export MATURIN_VERSION="$(PYTHON="$python" bash scripts/maturin-version.bash)"
+# Capture from the pinned checkout, before the neutral smoke-test directory.
+export TMC_BUILD_RUSTC="$(rustc --version)"
+export TMC_BUILD_CARGO="$(cargo --version)"
 uv lock --project python --check
 compat=()
 if [[ -n "${TMC_MANYLINUX:-}" ]]; then
@@ -76,8 +79,8 @@ uv pip install --python "$temp/venv/bin/python" --no-deps --no-build "$wheel"
 import hashlib
 import importlib.metadata
 import json
+import os
 import platform
-import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -100,7 +103,7 @@ def digest(path):
 assert nautilus_trader.__version__ == importlib.metadata.version("nautilus-trader") == version
 extension = Path(native.__file__).resolve()
 assert extension.is_relative_to(Path(sys.prefix).resolve()), extension
-assert isinstance(OrderBookDeltas.source_revision, property) or hasattr(OrderBookDeltas, "source_revision")
+assert hasattr(OrderBookDeltas, "source_revision")
 for name in ("request_data_fence", "data_fence_status", "release_data_fence", "abort_data_fence"):
     assert callable(getattr(LiveNodeHandle, name))
 assert HyperliquidDataClientConfig and SandboxExecutionClientConfig
@@ -127,8 +130,9 @@ manifest = {
     "build_python": sys.version,
     "build_platform": platform.platform(),
     "build_libc": platform.libc_ver(),
-    "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
-    "cargo": subprocess.check_output(["cargo", "--version"], text=True).strip(),
+    "rustc": os.environ["TMC_BUILD_RUSTC"],
+    "cargo": os.environ["TMC_BUILD_CARGO"],
+    "maturin": os.environ["MATURIN_VERSION"],
     "profile": "release",
     "lto": "thin",
 }
