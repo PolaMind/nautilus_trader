@@ -381,8 +381,6 @@ impl HyperliquidDataClient {
     }
 
     fn clear_book_sync(&mut self) {
-        // All old pending tasks must have been retired before a new session.
-        self.market_subscription_command_tail = None;
         for (_, publication) in self.compact_book_publications.drain() {
             publication.cancel();
         }
@@ -2862,6 +2860,23 @@ mod tests {
 
     fn btc_perp_id() -> InstrumentId {
         InstrumentId::from("BTC-PERP.HYPERLIQUID")
+    }
+
+    #[tokio::test]
+    async fn market_subscription_chain_waits_for_predecessor_even_when_polled_in_reverse() {
+        let mut client = data_client_with_refresh_interval(0);
+        let first = client.chain_market_subscription_command(async { 1 });
+        let mut second = std::pin::pin!(client.chain_market_subscription_command(async { 2 }));
+        let mut third = std::pin::pin!(client.chain_market_subscription_command(async { 3 }));
+
+        // Deterministic counterexample to independently spawned commands:
+        // a later future cannot enter its command even if polled first.
+        assert!(futures_util::poll!(&mut third).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(first.await, 1);
+        assert!(futures_util::poll!(&mut third).is_pending());
+        assert_eq!(second.await, 2);
+        assert_eq!(third.await, 3);
     }
 
     #[rstest]
