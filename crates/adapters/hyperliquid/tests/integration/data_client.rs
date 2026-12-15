@@ -108,6 +108,7 @@ struct TestServerState {
     last_request_type: Arc<tokio::sync::Mutex<Option<String>>>,
     subscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    trade_subscription_commands: Arc<tokio::sync::Mutex<Vec<Value>>>,
     asset_context_updates: Arc<tokio::sync::Notify>,
     bbo_updates: Arc<tokio::sync::Notify>,
     compact_updates: Arc<tokio::sync::Notify>,
@@ -180,7 +181,7 @@ async fn lock_stale_log_capture() -> tokio::sync::MutexGuard<'static, ()> {
 
 fn install_capturing_warn_logger() -> &'static CapturingWarnLogger {
     let logger = CAPTURING_WARN_LOGGER.get_or_init(CapturingWarnLogger::default);
-    let _ = log::set_logger(logger);
+    log::set_logger(logger).expect("isolated warning logger already installed");
     log::set_max_level(LevelFilter::Warn);
     logger.clear();
     logger
@@ -643,6 +644,9 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
                                     .and_then(|t| t.as_str())
                                     .unwrap_or("");
 
+                                if sub_type == "trades" {
+                                    state.trade_subscription_commands.lock().await.push(payload.clone());
+                                }
                                 let data_msg = match sub_type {
                                     "trades" => Some(json!({
                                         "channel": "trades",
@@ -712,6 +716,12 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
                                     _ => Some(json!({"channel": sub_type, "data": {}})),
                                 };
 
+                                if sub_type == "trades" {
+                                    let ack = json!({"channel":"subscriptionResponse", "data":{
+                                        "method":"subscribe", "subscription":subscription,
+                                    }});
+                                    socket.send(Message::Text(ack.to_string().into())).await.unwrap();
+                                }
                                 if let Some(data_msg) = data_msg
                                     && socket
                                         .send(Message::Text(data_msg.to_string().into()))
@@ -729,7 +739,10 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
                                     .lock()
                                     .await
                                     .push(subscription.clone());
-                                if subscription["type"] == "l2" {
+                                if subscription["type"] == "trades" {
+                                    state.trade_subscription_commands.lock().await.push(payload.clone());
+                                }
+                                if subscription["type"] == "l2" || subscription["type"] == "trades" {
                                     let ack = json!({"channel":"subscriptionResponse", "data":{
                                         "method":"unsubscribe", "subscription":subscription,
                                     }});
@@ -1432,6 +1445,81 @@ async fn test_data_client_subscribe_trades() {
         Duration::from_secs(5),
     )
     .await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn trade_subscription_churn_preserves_wire_command_order() {
+    use nautilus_common::messages::data::{SubscribeCommand, UnsubscribeCommand};
+
+    use crate::websocket::client::tests::command_sender_lock;
+
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut client =
+        HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, create_data_client_config(addr)).unwrap();
+    client.connect().await.unwrap();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let subscribe = SubscribeTrades::new(
+        id,
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+    let UnsubscribeCommand::Trades(unsubscribe) = SubscribeCommand::Trades(subscribe.clone())
+        .into_unsubscribe(UUID4::new(), UnixNanos::default(), None)
+    else {
+        unreachable!()
+    };
+
+    // Block transport admission, not the economic owner. Queue competing
+    // transitions without any sleeps, ACK waits or snapshots between them.
+    {
+        let ws = client.ws_client.clone();
+        let admission = command_sender_lock(&ws).write().await;
+        for _ in 0..4 {
+            client.subscribe_trades(subscribe.clone()).unwrap();
+            client.unsubscribe_trades(&unsubscribe).unwrap();
+        }
+        client.subscribe_trades(subscribe).unwrap();
+        drop(admission);
+    }
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.trade_subscription_commands.lock().await.len() >= 9 }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    let expected: Vec<_> = (0..9)
+        .map(|i| json!({
+            "method": if i % 2 == 0 { "subscribe" } else { "unsubscribe" },
+            "subscription": {"type":"trades", "coin":"BTC"},
+        }))
+        .collect();
+    let observed = state.trade_subscription_commands.lock().await.clone();
+    assert_eq!(observed, expected);
+    client.unsubscribe_trades(&unsubscribe).unwrap();
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.trade_subscription_commands.lock().await.len() >= 10 }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(state.trade_subscription_commands.lock().await.len(), 10);
+    assert_eq!(
+        state.trade_subscription_commands.lock().await.last().unwrap()["method"],
+        "unsubscribe",
+    );
     client.disconnect().await.unwrap();
 }
 
@@ -2862,6 +2950,12 @@ async fn compact_l2_queued_unsubscribe_retires_the_pending_publication() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_reports_stale_book_deltas_while_quotes_flow() {
+    if crate::test_support::isolate_global_logger_test(concat!(
+        module_path!(),
+        "::test_data_client_reports_stale_book_deltas_while_quotes_flow",
+    )) {
+        return;
+    }
     let _capture_guard = lock_stale_log_capture().await;
     let logger = install_capturing_warn_logger();
     let state = TestServerState::default();
@@ -2965,6 +3059,12 @@ async fn test_data_client_reports_stale_book_deltas_while_quotes_flow() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_stale_book_recovery_resubscribes_without_reconnect() {
+    if crate::test_support::isolate_global_logger_test(concat!(
+        module_path!(),
+        "::test_data_client_stale_book_recovery_resubscribes_without_reconnect",
+    )) {
+        return;
+    }
     let _capture_guard = lock_stale_log_capture().await;
     let logger = install_capturing_warn_logger();
     let state = TestServerState::default();
@@ -3421,6 +3521,12 @@ fn assert_snapshot(deltas: &OrderBookDeltas, instrument_id: InstrumentId, len: u
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_stale_quote_recovery_heals_without_reconnect() {
+    if crate::test_support::isolate_global_logger_test(concat!(
+        module_path!(),
+        "::test_data_client_stale_quote_recovery_heals_without_reconnect",
+    )) {
+        return;
+    }
     let _capture_guard = lock_stale_log_capture().await;
     let logger = install_capturing_warn_logger();
     let state = TestServerState::default();

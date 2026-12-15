@@ -3457,6 +3457,12 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn malformed_private_frame_logs_omit_payloads() {
+        if crate::test_support::isolate_global_logger_test(concat!(
+            module_path!(),
+            "::malformed_private_frame_logs_omit_payloads",
+        )) {
+            return;
+        }
         let _capture = capture_logs().await;
 
         let fixtures: serde_json::Value = serde_json::from_str(include_str!(
@@ -3544,6 +3550,12 @@ pub(super) mod tests {
     #[rstest]
     #[tokio::test]
     async fn outbound_subscription_logs_omit_payload_bodies() {
+        if crate::test_support::isolate_global_logger_test(concat!(
+            module_path!(),
+            "::outbound_subscription_logs_omit_payload_bodies",
+        )) {
+            return;
+        }
         let _capture = capture_logs().await;
 
         let signal = Arc::new(AtomicBool::new(false));

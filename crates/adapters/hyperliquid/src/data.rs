@@ -115,7 +115,7 @@ pub struct HyperliquidDataClient {
     stream_health: Arc<Mutex<MarketDataStreamHealthMonitor>>,
     book_sync: BookSyncTracker,
     compact_book_publications: AHashMap<(InstrumentId, BookStreamUse), CancellationToken>,
-    compact_book_command_tail: Option<tokio::sync::oneshot::Receiver<()>>,
+    market_subscription_command_tail: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl HyperliquidDataClient {
@@ -222,7 +222,7 @@ impl HyperliquidDataClient {
             stream_health,
             book_sync: BookSyncTracker::default(),
             compact_book_publications: AHashMap::new(),
-            compact_book_command_tail: None,
+            market_subscription_command_tail: None,
         })
     }
 
@@ -280,8 +280,9 @@ impl HyperliquidDataClient {
         Ok(())
     }
 
-    // Preserve the data client's command order without holding up the next command for a snapshot
-    fn chain_compact_book_command<F>(
+    // Preserve book/trade subscription command order at transport admission.
+    // Do not wait for a market-data snapshot or a wire acknowledgement here.
+    fn chain_market_subscription_command<F>(
         &mut self,
         command: F,
     ) -> impl std::future::Future<Output = F::Output> + Send + 'static
@@ -289,7 +290,7 @@ impl HyperliquidDataClient {
         F: std::future::Future + Send + 'static,
     {
         let (done, next) = tokio::sync::oneshot::channel();
-        let previous = self.compact_book_command_tail.replace(next);
+        let previous = self.market_subscription_command_tail.replace(next);
         async move {
             if let Some(previous) = previous {
                 let _ = previous.await;
@@ -318,7 +319,7 @@ impl HyperliquidDataClient {
         let ws = self.ws_client.clone();
         let book_sync = self.book_sync.clone();
         let snapshot_timeout = self.book_snapshot_timeout();
-        let command = self.chain_compact_book_command({
+        let command = self.chain_market_subscription_command({
             let ws = ws.clone();
             let book_sync = book_sync.clone();
             async move {
@@ -372,7 +373,7 @@ impl HyperliquidDataClient {
 
         let ws = self.ws_client.clone();
         let book_sync = self.book_sync.clone();
-        let command = self.chain_compact_book_command(async move {
+        let command = self.chain_market_subscription_command(async move {
             ws.unsubscribe_compact_book(instrument_id, stream_use, &book_sync)
                 .await
         });
@@ -1093,9 +1094,10 @@ impl DataClient for HyperliquidDataClient {
                 "HyperliquidPublicTrade subscriptions require metadata['instrument_id']",
             )?;
 
-            self.spawn_task("subscribe_public_trades", async move {
+            let command = self.chain_market_subscription_command(async move {
                 ws.subscribe_public_trades(instrument_id).await
             });
+            self.spawn_task("subscribe_public_trades", command);
 
             return Ok(());
         }
@@ -1181,9 +1183,10 @@ impl DataClient for HyperliquidDataClient {
                 "HyperliquidPublicTrade unsubscriptions require metadata['instrument_id']",
             )?;
 
-            self.spawn_task("unsubscribe_public_trades", async move {
+            let command = self.chain_market_subscription_command(async move {
                 ws.unsubscribe_public_trades(instrument_id).await
             });
+            self.spawn_task("unsubscribe_public_trades", command);
 
             return Ok(());
         }
@@ -1326,9 +1329,10 @@ impl DataClient for HyperliquidDataClient {
     fn subscribe_trades(&mut self, subscription: SubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&subscription.instrument_ids, |instrument_id| {
             let ws = self.ws_client.clone();
-            self.spawn_task("subscribe_trades", async move {
+            let command = self.chain_market_subscription_command(async move {
                 ws.subscribe_trades(instrument_id).await
             });
+            self.spawn_task("subscribe_trades", command);
 
             Ok(())
         })
@@ -1489,9 +1493,10 @@ impl DataClient for HyperliquidDataClient {
             log::debug!("Unsubscribing from trades: {instrument_id}");
 
             let ws = self.ws_client.clone();
-            self.spawn_task("unsubscribe_trades", async move {
+            let command = self.chain_market_subscription_command(async move {
                 ws.unsubscribe_trades(instrument_id).await
             });
+            self.spawn_task("unsubscribe_trades", command);
 
             Ok(())
         })
@@ -2855,6 +2860,23 @@ mod tests {
 
     fn btc_perp_id() -> InstrumentId {
         InstrumentId::from("BTC-PERP.HYPERLIQUID")
+    }
+
+    #[tokio::test]
+    async fn market_subscription_chain_waits_for_predecessor_even_when_polled_in_reverse() {
+        let mut client = data_client_with_refresh_interval(0);
+        let first = client.chain_market_subscription_command(async { 1 });
+        let mut second = std::pin::pin!(client.chain_market_subscription_command(async { 2 }));
+        let mut third = std::pin::pin!(client.chain_market_subscription_command(async { 3 }));
+
+        // Deterministic counterexample to independently spawned commands:
+        // a later future cannot enter its command even if polled first.
+        assert!(futures_util::poll!(&mut third).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(first.await, 1);
+        assert!(futures_util::poll!(&mut third).is_pending());
+        assert_eq!(second.await, 2);
+        assert_eq!(third.await, 3);
     }
 
     #[rstest]
