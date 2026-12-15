@@ -3788,6 +3788,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn malformed_submit_report_logs_omit_private_data() {
+        if crate::test_support::isolate_global_logger_test(concat!(
+            module_path!(),
+            "::malformed_submit_report_logs_omit_private_data",
+        )) {
+            return;
+        }
         let _capture = crate::websocket::handler::tests::capture_logs().await;
 
         let ws_client = HyperliquidWebSocketClient::new(

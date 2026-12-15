@@ -181,7 +181,7 @@ async fn lock_stale_log_capture() -> tokio::sync::MutexGuard<'static, ()> {
 
 fn install_capturing_warn_logger() -> &'static CapturingWarnLogger {
     let logger = CAPTURING_WARN_LOGGER.get_or_init(CapturingWarnLogger::default);
-    let _ = log::set_logger(logger);
+    log::set_logger(logger).expect("isolated warning logger already installed");
     log::set_max_level(LevelFilter::Warn);
     logger.clear();
     logger
@@ -2950,6 +2950,12 @@ async fn compact_l2_queued_unsubscribe_retires_the_pending_publication() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_reports_stale_book_deltas_while_quotes_flow() {
+    if crate::test_support::isolate_global_logger_test(concat!(
+        module_path!(),
+        "::test_data_client_reports_stale_book_deltas_while_quotes_flow",
+    )) {
+        return;
+    }
     let _capture_guard = lock_stale_log_capture().await;
     let logger = install_capturing_warn_logger();
     let state = TestServerState::default();
@@ -3053,6 +3059,12 @@ async fn test_data_client_reports_stale_book_deltas_while_quotes_flow() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_stale_book_recovery_resubscribes_without_reconnect() {
+    if crate::test_support::isolate_global_logger_test(concat!(
+        module_path!(),
+        "::test_data_client_stale_book_recovery_resubscribes_without_reconnect",
+    )) {
+        return;
+    }
     let _capture_guard = lock_stale_log_capture().await;
     let logger = install_capturing_warn_logger();
     let state = TestServerState::default();
@@ -3509,6 +3521,12 @@ fn assert_snapshot(deltas: &OrderBookDeltas, instrument_id: InstrumentId, len: u
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_stale_quote_recovery_heals_without_reconnect() {
+    if crate::test_support::isolate_global_logger_test(concat!(
+        module_path!(),
+        "::test_data_client_stale_quote_recovery_heals_without_reconnect",
+    )) {
+        return;
+    }
     let _capture_guard = lock_stale_log_capture().await;
     let logger = install_capturing_warn_logger();
     let state = TestServerState::default();

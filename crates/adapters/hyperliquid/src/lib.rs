@@ -81,6 +81,9 @@ pub mod websocket;
 
 mod book;
 
+#[cfg(test)]
+mod test_support;
+
 #[cfg(feature = "python")]
 pub mod python;
 
