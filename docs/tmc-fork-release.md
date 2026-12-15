@@ -69,3 +69,10 @@ The release package has no mandatory Python dependencies (optional visualization
 ## Future maintenance
 
 Only rebuild for demonstrated defects, upstream upgrade or new supported ABI/platform. No separate package index or permanent CI release matrix is needed for one wheel. New source or binary contents require a new local version and release; no overriding the existing tag/hash.
+
+
+## R03-5a2 candidate (tmc.2)
+
+Operator confirmed the Hyperliquid crate suite on `b276ac72ab37a4d6feb3ebac331dbbc5eb225884` after the subscription ordering and isolated logger-test corrections. The current release remains tmc.1. This candidate increments only the Python distribution version and matching workspace lock entry; Rust/upstream version and build feature set are unchanged.
+
+Build from the exact clean candidate HEAD with `bash scripts/tmc/build-wheel.bash`, retaining the actual wheel, build-manifest.json and SHA256SUMS under `dist/tmc/2.0.0rc10+tmc.2/`. For the first comparative gate retain the existing Linux x86_64 CPython 3.14 glibc 2.39 target; portability to the older 2.35 host is a separate measured build/acceptance gate. No release publication or change to B's formal lock until actual artifact identity is available and the candidate passes B's installed-wheel regression. Never reuse or overwrite tmc.1 assets. A clean smoke result is not a rapid-churn or financial acceptance result.
