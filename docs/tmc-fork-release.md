@@ -76,3 +76,17 @@ Only rebuild for demonstrated defects, upstream upgrade or new supported ABI/pla
 Operator confirmed the Hyperliquid crate suite on `b276ac72ab37a4d6feb3ebac331dbbc5eb225884` after the subscription ordering and isolated logger-test corrections. The current release remains tmc.1. This candidate increments only the Python distribution version and matching workspace lock entry; Rust/upstream version and build feature set are unchanged.
 
 Build from the exact clean candidate HEAD with `bash scripts/tmc/build-wheel.bash`, retaining the actual wheel, build-manifest.json and SHA256SUMS under `dist/tmc/2.0.0rc10+tmc.2/`. For the first comparative gate retain the existing Linux x86_64 CPython 3.14 glibc 2.39 target; portability to the older 2.35 host is a separate measured build/acceptance gate. No release publication or change to B's formal lock until actual artifact identity is available and the candidate passes B's installed-wheel regression. Never reuse or overwrite tmc.1 assets. A clean smoke result is not a rapid-churn or financial acceptance result.
+
+## Deferred cleanup: retired N03 publication fence (R06-1)
+
+B's `OrderedNativeSession` (R03+) uses a data-only `LiveNode` (`native_ingress.py`) paired with a synchronous `BacktestEngine` (`controlled_native.py`), and no longer installs a Sandbox execution client or calls `request_data_fence` / `NAUTILUS_DATA_FENCE`.
+
+In `v2.0.0rc10+tmc.2`, when `request_data_fence` is never called (`state.lease` is `None`), `DataPublicationFence` immediately forwards `DataEvent`/`SystemEvent` and `authorize_submit` returns `Ok(())` for untagged orders. Because this leaves zero runtime/correctness impact on TMC, do **not** rebuild or bump the wheel solely to delete N03. Instead, remove the retired N03 code together with the next required fork change/rebuild (`tmc.3` or later):
+
+- Delete `crates/live/src/node/fence.rs`.
+- Remove fence wiring from `crates/live/src/node/mod.rs` (`mod fence;`, `publication_fence`, `fence_active`, `LiveNodeHandle` fence methods, and `NAUTILUS_DATA_FENCE=` order-tag authorization).
+- Restore `crates/live/src/node/builder.rs` (`LiveNodeHandle::new()`), `crates/live/src/node/state.rs`, `crates/live/src/runner.rs`, `crates/live/src/python/node.rs`, and `python/nautilus_trader/live/__init__.pyi`.
+- Remove fence-only `DispatchIngress` / `DispatchSender::with_ingress` / `DispatchMessage::message()` from `crates/common/src/live/sender.rs` and `crates/common/src/live/dispatch.rs`.
+- Remove the 4 `LiveNodeHandle` fence method assertions from `scripts/tmc/build-wheel.bash`.
+
+Retain N01 (`OrderBookDeltas.source_revision`), N02 (`BookInvalidation` signals), and the `tmc.2` Hyperliquid subscription command ordering fix.
